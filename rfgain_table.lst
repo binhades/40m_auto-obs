@@ -3,7 +3,16 @@
 # One line per antenna: <ant>, <pol0_dB (I/Pol-A)>, <pol1_dB (Q/Pol-B)>
 # Lines starting with # are comments. Edit on atlas takes effect at the next
 # task's configuration window (table is loaded when RoachController is created).
-CA01, 0, 0
-CA02, 0.5, 3
-CA03, -3.5, -3.5
-CA04, 3, 3
+#CA01, 0, 0
+#CA02, 2, 5
+#CA03, -3.5, -3.5
+#CA04, 3, 3
+
+#------------
+# 3C286, El~30deg, user rfgain=5, 2026-09-21
+
+CA01, 3, 3
+CA02, 0, 3
+CA03, 7, 7
+CA04, 7, 7
+#------------

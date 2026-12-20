@@ -4,15 +4,18 @@ import json
 import asyncio
 import signal
 import os
+import re
+import shlex
 import sys
 import subprocess
-import re
+import tempfile
+import threading
 import time
 from pathlib import Path
 from datetime import datetime
 
 # --- VERSION CONTROL ---
-CONTROLLER_VERSION = "v0.4.3 (Live Task Queue)"
+CONTROLLER_VERSION = "v0.4.14 (Live Task Queue)"
 
 # --- IMPORTS ---
 current_dir = Path(__file__).parent.resolve()
@@ -30,6 +33,85 @@ class GlobalState:
         self.task_statuses = {}
 
 global_state = GlobalState()
+
+# --- SHARED DRIVER ALIVE-CHECK (v0.4.4) ---
+# One module-level asyncio task polls pgrep once per second and updates the
+# flag; every client's UI timer just reads it. Previously each client's
+# timer ran a BLOCKING subprocess.check_output(pgrep) — 10 users meant 10
+# spawns/s on the shared event loop, and a stalled pgrep froze all of them.
+async def driver_alive_loop():
+    while True:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "pgrep", "-a", "-f", "run_auto_obs",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=3)
+            found = False
+            for line in out.decode().strip().split('\n'):
+                if not line: continue
+                if any(x in line for x in ["vi ", "vim ", "nano ", "tail ", "grep ", "less ", "cat "]):
+                    continue
+                if ("python" in line or "bash" in line) and "run_auto_obs" in line:
+                    found = True
+                    break
+            global_state.running = found
+        except Exception:
+            pass  # keep last known state on transient pgrep failure
+        await asyncio.sleep(1)
+
+app.on_startup(driver_alive_loop)
+
+# --- QUEUE COMMIT (v0.4.4) ---
+# The queue FILE is authoritative once it exists. Each edit is a
+# read-mutate-atomic-replace transaction under one lock, so two operators'
+# edits compose instead of the last full-snapshot write clobbering the
+# first (v0.4.3 behavior). Unique tmp files (tempfile) — the old shared
+# .queue.tmp could interleave two concurrent writers' json.dump output.
+queue_commit_lock = threading.Lock()
+
+def read_queue_tasks():
+    try:
+        with open(obs_utils.QUEUE_FILE, 'r') as f:
+            data = json.load(f)
+        return data.get("schedule", [])
+    except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError):
+        return []
+
+def commit_queue_change(mutate):
+    """mutate(list_of_task_dicts) -> None, edits in place. Returns the
+    committed list. Caller re-syncs its local view from the return value."""
+    with queue_commit_lock:
+        tasks = read_queue_tasks()
+        mutate(tasks)
+        now_ts = datetime.now().timestamp()
+        live = [t for t in tasks if task_end_ts(t) >= now_ts]
+        data = {"version": obs_utils.DATA_VERSION, "schedule": live}
+        SCHEDULE_DIR = obs_utils.SCHEDULE_DIR
+        SCHEDULE_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=SCHEDULE_DIR, prefix=".queue_tmp_")
+        try:
+            with os.fdopen(fd, 'w') as f:
+                json.dump(data, f, indent=4)
+            os.replace(tmp_name, obs_utils.QUEUE_FILE)
+        except BaseException:
+            try: os.unlink(tmp_name)
+            except OSError: pass
+            raise
+        return live
+
+def queue_file_stamp():
+    try:
+        st = obs_utils.QUEUE_FILE.stat()
+        return (st.st_ino, st.st_mtime_ns)
+    except OSError:
+        return None
+
+def task_end_ts(task):
+    try:
+        start = datetime.strptime(task['start_time_cst'], "%Y-%m-%dT%H:%M:%S").timestamp()
+        return start + obs_utils.parse_duration(task['duration'])
+    except (KeyError, ValueError):
+        return 0.0
 
 # --- HELPER 1: Log Parsing & Streaming (Local) ---
 class LogReader:
@@ -62,10 +144,13 @@ class LogReader:
                 self.first_open = False
 
             lines = self.file.read()
-            if lines: 
+            if lines:
+                # No explicit scroll: NiceGUI's Log pins to the bottom while
+                # the user is at it and stays put when they scroll up. The old
+                # run_method('scrollToBottom') called a method the Log element
+                # doesn't have (client-side error on every read).
                 self.ui_log.push(lines)
-                self.ui_log.run_method('scrollToBottom') 
-                
+
                 if self.parse_status and self.status_callback:
                     status_changed = False
                     for line in lines.split('\n'):
@@ -106,88 +191,120 @@ class RemoteLogReader:
         self.filename = filename
         self.ui_log = ui_log_element
         self.process = None
-        self.should_run = True 
+        self.should_run = True
+        # Self-cleanup on real client deletion (departure after the
+        # reconnect window, or a pruned never-connected page load).
+        # on_disconnect is wrong for this: since NiceGUI 3.0 it fires on
+        # EVERY transient websocket drop — including drops the browser
+        # recovers from — which stopped the readers and froze the logs.
+        # (Semantics read from the installed client.py; v0.4.14.)
+        ui_log_element.client.on_delete(lambda: self.stop())
+
+    def _kill_ssh(self):
+        if self.process and self.process.returncode is None:
+            try: os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
+            except Exception: pass
+
+    def _push(self, text):
+        # RuntimeError = this Log element's client is deleted. Terminal:
+        # stop the loop and its ssh. The old code re-raised here (the
+        # except-handler pushed the error INTO the dead element), leaking
+        # the ssh tail — one of the two 502 leak paths.
+        try:
+            self.ui_log.push(text)
+        except RuntimeError:
+            self.stop()
 
     async def start_loop(self):
         self.should_run = True
-        last_scroll_time = 0
-        pending_scroll = False
-        
-        while self.should_run:
-            try:
-                cmd = [
-                    "ssh", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15",
-                    self.host,
-                    f"tail -n 50 -F {obs_utils.LOG_DIR}/{self.filename} 2>/dev/null"
-                ]
-                self.process = await asyncio.create_subprocess_exec(
-                    *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, preexec_fn=os.setsid
-                )
-                
-                while self.process and self.process.returncode is None:
-                    if self.process.stdout.at_eof(): break
-                    line = await self.process.stdout.readline()
-                    if line:
-                        # Push content immediately
-                        self.ui_log.push(line.decode().strip())
+        buf = []
 
-                        # Throttle scroll commands (max 5/s) so high-speed logs
-                        # (like Spec) don't flood the browser with updates.
-                        now = time.time()
-                        if now - last_scroll_time > 0.2:
-                            self.ui_log.run_method('scrollToBottom')
-                            last_scroll_time = now
-                        pending_scroll = True
-                    else:
-                        break
+        def flush():
+            if buf:
+                self._push("\n".join(buf))
+                buf.clear()
 
-                if self.should_run:
-                    self.ui_log.push(f"[GUI] Connection lost to {self.host}. Retrying...")
+        async def flusher():
+            # Batch pushes (~4/s, or 25-line bursts): per-line pushes at
+            # log-flood rate re-snap the Log view to the bottom between every
+            # wheel tick, so scrolling up was impossible. NiceGUI's Log itself
+            # pins to the bottom while the user is at it and stays put when
+            # they scroll up. (The old explicit run_method('scrollToBottom')
+            # called a method the Log element doesn't even have — client-side
+            # error 5x/s; removed 2026-09-13.)
+            while self.should_run:
+                await asyncio.sleep(0.25)
+                flush()
 
-                # Drain done (line == None) or EOF: force one final scroll so the
-                # view always lands on the latest line even after a throttled burst.
-                if pending_scroll:
-                    self.ui_log.run_method('scrollToBottom')
-                    pending_scroll = False
+        flush_task = asyncio.create_task(flusher())
+        try:
+            while self.should_run:
+                try:
+                    cmd = [
+                        "ssh", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15",
+                        self.host,
+                        f"tail -n 50 -F {shlex.quote(str(obs_utils.LOG_DIR / self.filename))} 2>/dev/null"
+                    ]
+                    self.process = await asyncio.create_subprocess_exec(
+                        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, preexec_fn=os.setsid
+                    )
 
-                if self.should_run:
-                    await asyncio.sleep(2)
-                
-                if self.should_run:
-                    self.ui_log.push(f"[GUI] Connection lost to {self.host}. Retrying...")
-                    await asyncio.sleep(2)
-            except Exception as e:
-                self.ui_log.push(f"[GUI Connect Error] {e}")
-                await asyncio.sleep(5)
+                    while self.process and self.process.returncode is None:
+                        if self.process.stdout.at_eof(): break
+                        line = await self.process.stdout.readline()
+                        if line:
+                            buf.append(line.decode().strip())
+                            if len(buf) >= 25:
+                                flush()
+                        else:
+                            break
+
+                    flush()
+                    if self.should_run:
+                        self._push(f"[GUI] Connection lost to {self.host}. Retrying...")
+                        await asyncio.sleep(2)
+                except Exception as e:
+                    flush()
+                    self._push(f"[GUI Connect Error] {e}")
+                    await asyncio.sleep(5)
+        finally:
+            flush_task.cancel()
+            self._kill_ssh()
 
     def stop(self):
         self.should_run = False
-        if self.process:
-            try: os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
-            except: pass
+        self._kill_ssh()
         
     def clear(self):
         self.ui_log.clear()
 
 # --- SYSTEM CHECKS ---
-def driver_process_running():
+def driver_pids():
+    """PIDs of real driver engines (py or bash). Editors/tails/pager are
+    excluded by the word filter; the engines themselves carry the flock, so
+    this is advisory only (GUI UX + ABORT fallback)."""
     try:
-        cmd = ["pgrep", "-a", "-f", "run_auto_obs.py"]
-        output = subprocess.check_output(cmd).decode().strip()
-
-        if output:
-            for line in output.split('\n'):
-                if any(x in line for x in ["vi ", "vim ", "nano ", "tail ", "grep "]): continue
-                if "python" in line and "run_auto_obs.py" in line:
-                    return True
+        output = subprocess.check_output(
+            ["pgrep", "-a", "-f", "run_auto_obs"]).decode().strip()
+        pids = []
+        for line in output.split('\n'):
+            if not line: continue
+            if any(x in line for x in ["vi ", "vim ", "nano ", "tail ", "grep ", "less ", "cat "]):
+                continue
+            pid_str, _, cmdline = line.partition(' ')
+            if ("python" in cmdline or "bash" in cmdline) and "run_auto_obs" in cmdline:
+                pids.append(int(pid_str))
+        return pids
     except Exception:
-        pass
-    return False
+        return []
+
+def driver_process_running():
+    return bool(driver_pids())
 
 def check_existing_process():
-    if driver_process_running():
-        if not global_state.running: global_state.running = True
-    else:
+    # v0.4.4: the shared driver_alive_loop owns global_state.running; this
+    # kept as a cheap sync for the synchronous RUN path (no subprocess).
+    if global_state.process is not None and global_state.process.poll() == 0:
         if global_state.running: global_state.running = False
 
 # --- UI ENTRY POINT ---
@@ -196,7 +313,9 @@ def main_page():
 
     active_readers = []
     # Staging: the one file currently under review. Replaced on each load.
-    local_state = {'staging_name': None, 'staging_tasks': []}
+    # queue_stamp: (ino, mtime_ns) of the queue file at last read — a change
+    # means ANOTHER client committed an edit and this view must reload.
+    local_state = {'staging_name': None, 'staging_tasks': [], 'queue_stamp': None}
     # Queue: the to-be-observed list (list of clean task dicts + '_uid').
     queue = []
 
@@ -218,22 +337,29 @@ def main_page():
         return [f.name for f in files]
 
     def write_queue_file():
-        """GUI is the single queue-file writer. Drops finished tasks; atomic replace."""
-        now_ts = datetime.now().timestamp()
-        live = [t for t in queue if task_end_ts(t) >= now_ts]
-        queue[:] = live
-        data = {"version": obs_utils.DATA_VERSION,
-                "schedule": [{k: v for k, v in t.items() if k not in UI_KEYS} for t in queue]}
-        tmp = obs_utils.QUEUE_FILE.with_suffix('.tmp')
-        with open(tmp, 'w') as f: json.dump(data, f, indent=4)
-        os.replace(tmp, obs_utils.QUEUE_FILE)
+        """Commit the ENTIRE local queue (RUN press: seed the file with what
+        this client shows). Incremental edits during a run go through
+        commit_queue_change() so other clients' edits are merged, not lost.
+        Drops finished tasks; atomic replace under the commit lock."""
+        def _seed(tasks):
+            tasks[:] = [{k: v for k, v in t.items() if k not in UI_KEYS} for t in queue]
+        committed = commit_queue_change(_seed)
+        sync_queue_from_disk(committed)
 
-    def task_end_ts(task):
-        try:
-            start = datetime.strptime(task['start_time_cst'], "%Y-%m-%dT%H:%M:%S").timestamp()
-            return start + obs_utils.parse_duration(task['duration'])
-        except (KeyError, ValueError):
-            return 0.0
+    def sync_queue_from_disk(tasks=None):
+        """Rebuild the local queue view from a disk-shaped task list
+        (re-derives _uid incl. -2/-3 dedupe suffixes via uid_map).
+        Finished tasks are dropped: they linger in the file until the next
+        commit (the driver never writes it), and a fresh view must not show
+        them as PENDING."""
+        if tasks is None:
+            tasks = read_queue_tasks()
+        now_ts = datetime.now().timestamp()
+        queue[:] = []
+        for u, i in obs_utils.uid_map(tasks).items():
+            if task_end_ts(tasks[i]) < now_ts: continue
+            t = dict(tasks[i]); t['_uid'] = u
+            queue.append(t)
 
     def uid_set(tasks):
         return set(obs_utils.uid_map(tasks).keys())
@@ -279,10 +405,24 @@ def main_page():
     def update_queue_table():
         if schedule_table is None: return
         rows = []
+        now_ts = datetime.now().timestamp()
         for i, task in enumerate(sorted(queue, key=lambda t: t.get('start_time_cst') or '')):
             uid = task.get('_uid') or obs_utils.uid_for(task)
             task['_uid'] = uid
             status = global_state.task_statuses.get(uid, "PENDING")
+            if status == "ERROR":
+                try:
+                    starts_in_future = datetime.strptime(
+                        task['start_time_cst'], "%Y-%m-%dT%H:%M:%S").timestamp() > now_ts
+                except (KeyError, ValueError):
+                    starts_in_future = False
+                if starts_in_future:
+                    # A task that has not started cannot hold a terminal
+                    # status: this ERROR is stale — left by a previous
+                    # incarnation of the same uid (removed then re-added) and
+                    # re-applied by every session-log replay on page load
+                    # (LogReader re-reads the active session from the top).
+                    status = "PENDING"
             locked = task_locked(task, status)
             msg = {"RUNNING": "Running", "DONE": "Done", "ERROR": "Error"}.get(status, "")
             rows.append(make_row(task, uid, status, locked, msg))
@@ -307,7 +447,13 @@ def main_page():
         staging_table.update()
 
     def update_status_ui():
-        check_existing_process()
+        # Cross-client queue visibility (v0.4.4): if another client committed
+        # an edit, the file's stamp changes and this client reloads it.
+        stamp = queue_file_stamp()
+        if stamp != local_state.get('queue_stamp'):
+            local_state['queue_stamp'] = stamp
+            sync_queue_from_disk()
+            update_queue_table()
 
         if status_label:
             if global_state.running:
@@ -324,42 +470,81 @@ def main_page():
         update_queue_table()
         update_staging_table()
 
+    def stage_schedule_data(data, display_name):
+        """Validate and show one schedule under review — shared by the
+        SCHEDULE_DIR file-select and the local-file upload."""
+        is_valid, result = obs_utils.verify_schedule(data)
+        errs = result if isinstance(result, dict) else ({'global': [str(result)]} if not is_valid else {})
+        # Global errors (version mismatch, missing schedule, antenna
+        # conflicts) belong to no single task; on version mismatch the
+        # per-task checks never even run, so the rows must not read green.
+        global_msgs = errs.get('global', [])
+
+        tasks = []
+        for i, task in enumerate(data.get('schedule', [])):
+            t = dict(task)
+            msgs = list(global_msgs) + list(errs.get(i, []))
+            t['_errors'] = " | ".join(msgs) if msgs else None
+            tasks.append(t)
+
+        local_state['staging_name'] = display_name
+        local_state['staging_tasks'] = tasks
+        staging_upload_name.set_text(display_name)
+        if staging_status_label is not None:
+            if global_msgs:
+                staging_status_label.set_text(f"FILE ERROR: {' | '.join(global_msgs)}")
+                staging_status_label.classes('text-red-400 font-bold', remove='text-green-400')
+            else:
+                staging_status_label.set_text("")
+                staging_status_label.classes('', remove='text-red-400 font-bold')
+        update_staging_table()
+        ui.notify(f"Loaded {display_name}: {len(tasks)} task(s)" +
+                  ("" if is_valid else " - errors found, see review table"),
+                  type='positive' if is_valid else 'warning')
+
     def load_staging(filename):
+        if not filename: return
         try:
-            path = obs_utils.SCHEDULE_DIR / filename
+            # filename arrives from the browser (select options today, but a
+            # crafted socket.io event can send anything) — confine it to
+            # SCHEDULE_DIR (v0.4.4; was an arbitrary-file read via "../").
+            safe = os.path.basename(filename)
+            if safe != filename or not safe.endswith('.json'):
+                ui.notify("Invalid file name", type='negative'); return
+            path = obs_utils.SCHEDULE_DIR / safe
             with open(path, 'r') as f: data = json.load(f)
-
-            is_valid, result = obs_utils.verify_schedule(data)
-            errs = result if isinstance(result, dict) else ({'global': [str(result)]} if not is_valid else {})
-            # Global errors (version mismatch, missing schedule, antenna
-            # conflicts) belong to no single task; on version mismatch the
-            # per-task checks never even run, so the rows must not read green.
-            global_msgs = errs.get('global', [])
-
-            tasks = []
-            for i, task in enumerate(data.get('schedule', [])):
-                t = dict(task)
-                msgs = list(global_msgs) + list(errs.get(i, []))
-                t['_errors'] = " | ".join(msgs) if msgs else None
-                tasks.append(t)
-
-            local_state['staging_name'] = filename
-            local_state['staging_tasks'] = tasks
-            if staging_status_label is not None:
-                if global_msgs:
-                    staging_status_label.set_text(f"FILE ERROR: {' | '.join(global_msgs)}")
-                    staging_status_label.classes('text-red-400 font-bold', remove='text-green-400')
-                else:
-                    staging_status_label.set_text("")
-                    staging_status_label.classes('', remove='text-red-400 font-bold')
-            update_staging_table()
-            ui.notify(f"Loaded {filename}: {len(tasks)} task(s)" +
-                      ("" if is_valid else " - errors found, see review table"),
-                      type='positive' if is_valid else 'warning')
+            stage_schedule_data(data, filename)
         except json.JSONDecodeError:
             ui.notify(f"{filename}: invalid JSON syntax", type='negative')
         except Exception as e:
             ui.notify(f"Error: {e}", type='negative')
+
+    async def handle_staging_upload(e):
+        # Local schedule file into the same review pipeline as the
+        # file-select. NiceGUI 3.6.1 (atlas venv) event shape, read from
+        # the installed source: UploadEventArguments carries `file`
+        # (a FileUpload: .name, await .read() -> bytes) and has NO
+        # `content` attribute — the uploader's hasattr(e,'content')
+        # branch is dead code on this install; its live branch is e.file.
+        try:
+            name = e.file.name or 'schedule.json'
+            raw = await e.file.read()
+            # q-uploader lists every uploaded file below the control until
+            # reset; files aren't stored here, so clear it — the current
+            # name shows beside the control instead (set in
+            # stage_schedule_data, shared with the file-select path).
+            staging_upload.reset()
+            if not name.endswith('.json'):
+                ui.notify("Only .json schedule files are accepted", type='negative'); return
+            data = json.loads(raw.decode('utf-8'))
+            stage_schedule_data(data, name)
+            # The staged view is the upload now; drop the stale server-file
+            # selection (load_staging ignores the falsy on_change value).
+            file_select.value = None
+        except json.JSONDecodeError:
+            ui.notify(f"{name}: invalid JSON syntax", type='negative')
+        except Exception as err:
+            ui.notify(f"Upload error: {err}", type='negative')
 
     def add_to_queue(uid):
         task = next((t for t in local_state['staging_tasks'] if t.get('_uid') == uid), None)
@@ -372,7 +557,12 @@ def main_page():
         candidate = {k: v for k, v in task.items() if k not in UI_KEYS}
         merged = [{k: v for k, v in t.items() if k not in UI_KEYS} for t in queue] + [candidate]
         data = {"version": obs_utils.DATA_VERSION, "schedule": merged}
-        is_valid, result = obs_utils.verify_schedule(data)
+        # check_past=False: the live queue legitimately holds IN-FLIGHT tasks
+        # whose start is already past — validating with check_past=True made
+        # every mid-session add fail on the running task (v0.4.5). The
+        # driver re-validates the same way on queue change; antenna
+        # collisions still fail globally.
+        is_valid, result = obs_utils.verify_schedule(data, check_past=False)
         if not is_valid:
             msgs = None
             if isinstance(result, dict):
@@ -383,10 +573,15 @@ def main_page():
             return
 
         clean = {k: v for k, v in task.items() if k not in UI_KEYS}
-        clean['_uid'] = uid
-        queue.append(clean)
-        queue.sort(key=lambda t: t.get('start_time_cst') or '')
-        write_queue_file()
+
+        def _add(tasks):
+            tasks.append(clean)
+            tasks.sort(key=lambda t: t.get('start_time_cst') or '')
+        sync_queue_from_disk(commit_queue_change(_add))
+        # A re-added uid inherits the stale terminal status its previous
+        # incarnation left in the driver log (e.g. CANCELLED from a removal).
+        # A pending task logs nothing more until it starts, so drop it here.
+        global_state.task_statuses.pop(task.get('_uid'), None)
         update_queue_table()
         update_staging_table()
         ui.notify(f"Added {task.get('source')} to queue", type='positive')
@@ -394,20 +589,29 @@ def main_page():
     def add_all_valid():
         staged = [t for t in local_state['staging_tasks'] if not t.get('_errors')]
         added = skipped = 0
+        candidates = []
         for task in staged:
             uid = task.get('_uid') or obs_utils.uid_for(task)
-            if uid in uid_set(queue):
+            if uid in uid_set(queue) or any(c.get('_staged_uid') == uid for c in candidates):
                 skipped += 1; continue
             candidate = {k: v for k, v in task.items() if k not in UI_KEYS}
-            merged = [{k: v for k, v in t.items() if k not in UI_KEYS} for t in queue] + [candidate]
-            is_valid, _ = obs_utils.verify_schedule({"version": obs_utils.DATA_VERSION, "schedule": merged})
+            merged = [{k: v for k, v in t.items() if k not in UI_KEYS} for t in queue] \
+                     + [{k: v for k, v in c.items() if k != '_staged_uid'} for c in candidates] \
+                     + [candidate]
+            is_valid, _ = obs_utils.verify_schedule({"version": obs_utils.DATA_VERSION, "schedule": merged},
+                                                    check_past=False)
             if not is_valid:
                 skipped += 1; continue
-            clean = dict(candidate); clean['_uid'] = uid
-            queue.append(clean); added += 1
+            candidate['_staged_uid'] = uid
+            candidates.append(candidate); added += 1
         if added or skipped:
-            queue.sort(key=lambda t: t.get('start_time_cst') or '')
-            write_queue_file()
+            clean_candidates = [{k: v for k, v in c.items() if k != '_staged_uid'} for c in candidates]
+            def _add_all(tasks):
+                tasks.extend(clean_candidates)
+                tasks.sort(key=lambda t: t.get('start_time_cst') or '')
+            sync_queue_from_disk(commit_queue_change(_add_all))
+            for c in candidates:
+                global_state.task_statuses.pop(c['_staged_uid'], None)  # stale CANCELLED/ERROR from a prior removal
             update_queue_table(); update_staging_table()
             ui.notify(f"Added {added} task(s)" + (f", skipped {skipped}" if skipped else ""),
                       type='positive' if added else 'warning')
@@ -418,11 +622,28 @@ def main_page():
         status = global_state.task_statuses.get(uid, "PENDING")
         if task_locked(task, status):
             ui.notify("Task is locked (running or starts within 60 s)", type='warning'); return
-        queue[:] = [t for t in queue if t.get('_uid') != uid]
-        write_queue_file()  # engine picks up the removal while running
+
+        def _del(tasks):
+            # Disk tasks carry no _uid; uid_map re-derives them (incl. -2/-3
+            # dedupe suffixes) in the same order the client's view was built.
+            i = obs_utils.uid_map(tasks).get(uid)
+            if i is not None: tasks.pop(i)
+        sync_queue_from_disk(commit_queue_change(_del))  # engine picks up the removal while running
         update_queue_table()
         update_staging_table()
         ui.notify(f"Removed {task.get('source')} from queue", type='info')
+
+    def download_task(uid):
+        """Export one queue task as a single-task schedule file (same shape
+        the scheduler's download_json emits), so it can be edited locally and
+        loaded back via the upload control or the uploader service."""
+        task = next((t for t in queue if t.get('_uid') == uid), None)
+        if task is None:
+            ui.notify("Task not found in queue", type='warning'); return
+        clean = {k: v for k, v in task.items() if k not in UI_KEYS}
+        payload = json.dumps({"version": obs_utils.DATA_VERSION, "schedule": [clean]},
+                             indent=4).encode('utf-8')
+        ui.download(payload, f"{uid}.json")
 
     async def run_observation():
         check_existing_process()
@@ -447,16 +668,41 @@ def main_page():
             update_status_ui()
             ui.notify("Observation Launched! Add tasks to the queue while it runs.", type='positive')
 
+            # The engine flocks ~/schedule/.driver.lock (v0.2.2); if it lost
+            # a race against another driver it exits(2) within a second.
+            # Report that instead of letting the 1s poll silently flip to IDLE.
+            await asyncio.sleep(1.5)
+            if global_state.process.poll() == 2:
+                global_state.running = False
+                update_status_ui()
+                ui.notify("Engine exited: another driver already holds the "
+                          "engine lock (run_auto_obs running in a terminal?)",
+                          type='negative', multi_line=True, timeout=8000)
+
         except Exception as e:
             ui.notify(f"Launch Failed: {e}", type='negative')
 
     def stop_observation():
+        # PID-directed kill (v0.4.4) — never `pkill -f`, which pattern-matches
+        # anything with run_auto_obs on its cmdline (editors, tails). The
+        # GUI-launched engine runs in its own session (preexec_fn=os.setsid),
+        # so killpg SIGTERMs the whole tree; the driver's signal handler then
+        # terminates its ssh children and remote recorders.
         try:
-            subprocess.run(["pkill", "-f", "run_auto_obs.py"])
-            with open(obs_utils.ACTIVE_DRIVER_LOG, 'a') as f: f.write("\n>>> ABORT SIGNAL SENT (pkill) <<<\n")
-        except Exception as e: ui.notify(f"Stop Error: {e}")
-
-    app.on_disconnect(lambda: [r.stop() for r in active_readers])
+            killed = False
+            proc = global_state.process
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    killed = True
+                except (ProcessLookupError, PermissionError):
+                    pass
+            if not killed:
+                for pid in driver_pids():
+                    try: os.kill(pid, signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError): pass
+            with open(obs_utils.ACTIVE_DRIVER_LOG, 'a') as f: f.write("\n>>> ABORT SIGNAL SENT (SIGTERM to driver pid) <<<\n")
+        except Exception as e: ui.notify(f"Stop Error: {e}", type='negative')
 
     # --- LAYOUT ---
     ui.query('.q-page').classes('flex-center w-full max-w-full px-4')
@@ -483,6 +729,10 @@ def main_page():
                 file_select = ui.select(get_file_list(), label="Select Schedule File",
                                         on_change=lambda e: load_staging(e.value)).classes('w-72')
                 ui.button('Reload', on_click=lambda: file_select.set_options(get_file_list()), icon='refresh').props('flat')
+                ui.label('Load local schedule:').classes('text-sm text-gray-600')
+                staging_upload = ui.upload(on_upload=handle_staging_upload, auto_upload=True, multiple=False,
+                                           max_file_size=1_000_000).props('accept=.json flat color=primary')
+                staging_upload_name = ui.label('').classes('text-xs text-gray-400 font-mono')
                 ui.space()
                 ui.button('Add All Valid', on_click=add_all_valid, icon='playlist_add').classes('bg-blue-600 text-white')
 
@@ -529,9 +779,47 @@ def main_page():
                 ui.space()
                 btn_run = ui.button('RUN OBSERVATION', on_click=run_observation, icon='play_arrow').classes('bg-green-600 text-white')
                 btn_stop = ui.button('ABORT', on_click=stop_observation, icon='stop').classes('bg-red-600 text-white')
+                # Daily operator summary CSVs, written by the driver
+                # (run_auto_obs v0.2.5) as each task reaches a terminal state.
+                with ui.row().classes('items-center gap-2'):
+                    def summary_files():
+                        return sorted((p.name for p in obs_utils.LOG_DIR.glob('obs_summary_*.csv')),
+                                      reverse=True)
+                    _opts = summary_files()
+                    _today = f"obs_summary_{datetime.now().strftime('%Y-%m-%d')}.csv"
+                    summary_select = ui.select(
+                        options=_opts,
+                        value=_today if _today in _opts else (_opts[0] if _opts else None),
+                        label='Daily summary',
+                    ).classes('w-48')
+
+                    def refresh_summary_options():
+                        opts = summary_files()
+                        summary_select.options = opts
+                        if opts and summary_select.value not in opts:
+                            summary_select.value = opts[0]
+                        if not opts:
+                            summary_select.value = None
+                        summary_select.update()
+
+                    def download_summary():
+                        name = summary_select.value
+                        if not name:
+                            ui.notify('No summary file to download yet', type='warning')
+                            return
+                        path = obs_utils.LOG_DIR / name
+                        if not path.exists():
+                            ui.notify(f'{name} no longer exists', type='warning')
+                            refresh_summary_options()
+                            return
+                        ui.download(path.read_bytes(), name)
+
+                    ui.button(icon='refresh', on_click=refresh_summary_options).props('flat dense').tooltip('Refresh summary list')
+                    ui.button('Summary CSV', on_click=download_summary, icon='file_download').classes('bg-blue-600 text-white')
 
             queue_cols = [
                 {'name': 'id', 'label': '#', 'field': '_id', 'align': 'left', 'sortable': True},
+                {'name': 'project', 'label': 'Project', 'field': 'project_id', 'align': 'left'},
                 {'name': 'status', 'label': 'Status', 'field': '_status', 'align': 'left'},
                 {'name': 'source', 'label': 'Source', 'field': 'source', 'align': 'left'},
                 {'name': 'start', 'label': 'Start (CST)', 'field': 'start_time_cst', 'align': 'left'},
@@ -548,6 +836,7 @@ def main_page():
             schedule_table.add_slot('body', r'''
                 <q-tr :props="props" :class="props.row._class">
                     <q-td key="id" :props="props">{{ props.row._uid }}</q-td>
+                    <q-td key="project" :props="props">{{ props.row.project_id }}</q-td>
                     <q-td key="status" :props="props">
                         <span v-if="props.row._status == 'RUNNING'" class="spinner-border spinner-border-sm">⏳</span>
                         {{ props.row._status }}
@@ -561,6 +850,10 @@ def main_page():
                     <q-td key="dgain_display" :props="props">{{ props.row.dgain_display }}</q-td>
                     <q-td key="ants" :props="props">{{ props.row.ant_display }}</q-td>
                     <q-td key="del" :props="props">
+                        <q-btn icon="download" color="primary" flat dense round
+                            @click="$parent.$emit('dltask', props.row._uid)">
+                            <q-tooltip>Download task JSON</q-tooltip>
+                        </q-btn>
                         <q-btn icon="delete" color="negative" flat dense round
                             :disable="props.row._disabled"
                             @click="$parent.$emit('deltask', props.row._uid)">
@@ -570,20 +863,7 @@ def main_page():
                 </q-tr>
             ''')
             schedule_table.on('deltask', lambda e: delete_from_queue(e.args))
-
-            # Resume: if a queue file exists (engine aborted earlier / GUI restarted),
-            # load it back into the queue table.
-            if obs_utils.QUEUE_FILE.exists():
-                try:
-                    with open(obs_utils.QUEUE_FILE) as f: qdata = json.load(f)
-                    now_ts = datetime.now().timestamp()
-                    for t in qdata.get('schedule', []):
-                        if task_end_ts(t) >= now_ts:
-                            t['_uid'] = obs_utils.uid_for(t)
-                            queue.append(t)
-                    update_queue_table()
-                except Exception:
-                    pass
+            schedule_table.on('dltask', lambda e: download_task(e.args))
 
         with ui.tab_panel(tab_drv):
             ui.label("Driver Output (active_driver_session.log)").classes('font-bold text-gray-600')
@@ -621,7 +901,14 @@ def main_page():
                     asyncio.create_task(r2.start_loop())
                     asyncio.create_task(r3.start_loop())
     
-    update_status_ui() 
+    # Pick up a queue another client created before this page load (all
+    # functions above are defined by now), and remember its stamp so our own
+    # commits don't self-echo through the 1s reload.
+    if queue_file_stamp() is not None:
+        sync_queue_from_disk()
+        local_state['queue_stamp'] = queue_file_stamp()
+
+    update_status_ui()
 
 # Loopback-only bind (v0.4.3): the network entry point is the nginx reverse
 # proxy (https://atlas/controller/ -> 127.0.0.1:8082). This GUI drives the

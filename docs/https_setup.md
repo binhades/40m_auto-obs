@@ -54,6 +54,56 @@ setup (superseded but still supported in code via cert auto-detect).
   etc. (polkit blocks plain `systemctl restart` as obs). Restart the
   controller only when no driver is running.
 
+### Basic auth (since 2026-09-10)
+
+The whole :443 vhost sits behind nginx basic auth — without it anyone on
+the LAN could reach the controller anonymously (it drives the hardware).
+
+```bash
+sudo dnf install -y httpd-tools                       # provides htpasswd
+sudo htpasswd -B -c /etc/nginx/.htpasswd_fastobs alice  # -c creates the file (first user only)
+sudo htpasswd -B /etc/nginx/.htpasswd_fastobs bob       # further users, no -c
+sudo chown root:nginx /etc/nginx/.htpasswd_fastobs && sudo chmod 640 /etc/nginx/.htpasswd_fastobs
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+`-B` = bcrypt. Directives live at server level in
+`docs/nginx_fast-obs.conf` (`auth_basic "FAST 40m ops"`), so the index
+page and all four locations are gated together. Browser prompts once per
+profile and caches the credentials; verify with `curl -k --noproxy '*'
+https://atlas/monitor/` → 401 without `-u`, 200 with it.
+
+### Chaining a remote reverse proxy
+
+A remote nginx (public host) can front atlas and keep everything above
+intact. Point its site at atlas over HTTPS and **forward the auth and
+websocket headers** — then atlas's basic auth stays ON as the
+defense-in-depth second gate:
+
+```nginx
+location / {
+    proxy_pass https://atlas.internal.example;   # resolves to atlas 10.128.3.39
+    proxy_ssl_verify off;                        # atlas cert is self-signed; or install its CA chain
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;      # websockets are mandatory
+    proxy_set_header Connection $connection_upgrade;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto https;
+    # Authorization: forwarded by default — do NOT add proxy_set_header Authorization ""
+    # X-Forwarded-Prefix: only set this if the remote path differs from atlas's;
+    # leaving it absent lets atlas's own per-location values apply.
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+```
+
+With `map $http_upgrade $connection_upgrade` defined once on the remote
+host (same block as `docs/nginx_fast-obs.conf`). Browsers attach cached
+basic-auth credentials to the same-origin websocket handshake, so no
+re-prompt loop occurs. The remote hop should also run TLS; nothing in
+the four services needs code changes for this topology.
+
 ## Per-service HTTPS (superseded, still in the code)
 
 Each service auto-detects a cert pair (`~/observe/certs/<service>.{crt,key}`)

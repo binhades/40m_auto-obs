@@ -12,7 +12,7 @@ current_dir = Path(__file__).parent.resolve()
 if str(current_dir) not in sys.path: sys.path.append(str(current_dir))
 import obs_utils
 
-VERSION = "v0.2.10 (Localhost Bind)"
+VERSION = "v0.2.11 (Upload Size Cap)"
 
 @ui.page('/')
 def main_page():
@@ -202,7 +202,10 @@ def main_page():
         with ui.column().classes('w-full items-center py-10 border-2 border-dashed border-gray-300 rounded-lg bg-gray-50') as upload_area:
             ui.icon('upload_file', size='4rem').classes('text-gray-400 mb-2')
             ui.label("Drag & Drop JSON Schedule").classes('text-lg text-gray-500 font-medium')
-            ui.upload(on_upload=handle_upload, auto_upload=True, multiple=False).props('accept=.json flat color=primary')
+            # Schedule files are KBs; a hard cap stops a 25 MB nginx-body
+            # upload from being buffered per client for nothing.
+            ui.upload(on_upload=handle_upload, auto_upload=True, multiple=False,
+                      max_file_size=1_000_000).props('accept=.json flat color=primary')
 
         # 2. Preview Container
         with ui.column().classes('w-full gap-4') as preview_container:

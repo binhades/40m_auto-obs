@@ -38,7 +38,7 @@ if str(current_dir) not in sys.path:
 import obs_utils
 from roach_tools import RoachBoard, RoachError, read_monitor_snapshot, read_spectra
 
-MONITOR_VERSION = "v0.2.3"
+MONITOR_VERSION = "v0.2.4"
 
 LINK_CHECK_INTERVAL_S = 1.0
 LINK_TCP_TIMEOUT_S = 0.5
@@ -261,7 +261,33 @@ def set_chart_options(chart, options):
     chart.update()
 
 
-def build_plot_options(pin_idx=None):
+def track_legend(store):
+    """Handler factory for 'chart:legendselectchanged' (forwarded by
+    NiceGUI's echart.js). Without re-applying the user's legend selection,
+    every refresh() rebuilt the options with all curves visible — a hidden
+    curve came back within seconds (2026-09-13)."""
+    def _handler(e):
+        # With args=['selected'], the client keeps only that key (nicegui.js
+        # stringifyEventArgs) and the server unwraps single-arg events to the
+        # arg itself (client.py handle_event) — e.args IS {'selected': {...}},
+        # not a 1-tuple. Tolerate a bare name→bool map defensively; ignore
+        # anything else rather than wiping the store.
+        sel = e.args if isinstance(e.args, dict) else None
+        if sel is None:
+            return
+        if set(sel) == {'selected'}:
+            # Envelope from the args filter — accept only well-formed ones.
+            if not isinstance(sel['selected'], dict):
+                return
+            sel = sel['selected']
+        if not sel:
+            return
+        store.clear()
+        store.update(sel)
+    return _handler
+
+
+def build_plot_options(pin_idx=None, legend_sel=None):
     # x labels are HH:MM (no seconds — the poll cadence is minute-aligned).
     xs = [p["ts"][11:16] for p in HISTORY_WINDOW]
     series = []
@@ -289,13 +315,16 @@ def build_plot_options(pin_idx=None):
             "label": {"show": False},
             "data": [{"xAxis": xs[pin_idx]}],
         })
+    legend = {"data": [s["name"] for s in series], "top": 2,
+              "left": "center", "textStyle": {"fontSize": 11}}
+    if legend_sel:
+        legend["selected"] = dict(legend_sel)
     return {
         "animation": False,
         # No in-chart title: it collided with the y-axis name; the legend
         # already identifies pol0/pol1 per board.
         "tooltip": {"trigger": "axis"},
-        "legend": {"data": [s["name"] for s in series], "top": 2,
-                   "left": "center", "textStyle": {"fontSize": 11}},
+        "legend": legend,
         "grid": {"left": 50, "right": 16, "top": 26, "bottom": 44},
         "xAxis": {"type": "category", "data": xs,
                   "axisLabel": {"fontSize": 10, "interval": "auto"}},
@@ -343,7 +372,7 @@ def spec_series_values(arr, sel, n_ch):
     return raw, bitsel
 
 
-def build_spec_options(ant, pol, point):
+def build_spec_options(ant, pol, point, legend_sel=None):
     """ECharts options for one spectra panel; point is a HISTORY_WINDOW entry."""
     title = f"{ant} pol{pol}"
     if point is None or point.get("spec", {}).get(ant) is None:
@@ -369,13 +398,16 @@ def build_spec_options(ant, pol, point):
     raw, bitsel = spec_series_values(ps["aa"] if pol == 0 else ps["bb"], sel, n_ch)
 
     xs = list(range(n_ch))
+    legend = {"data": ["raw log2(P+1)", "bitsel log2(b+1)"], "top": 20,
+              "textStyle": {"fontSize": 10}}
+    if legend_sel:
+        legend["selected"] = dict(legend_sel)
     return {
         "animation": False,
         "title": {"text": (f"{ant} pol{pol} — {point['ts']} (bitsel {sel})"),
                   "left": "center", "top": 2, "textStyle": {"fontSize": 12}},
         "tooltip": {"trigger": "axis"},
-        "legend": {"data": ["raw log2(P+1)", "bitsel log2(b+1)"], "top": 20,
-                   "textStyle": {"fontSize": 10}},
+        "legend": legend,
         "grid": {"left": 50, "right": 50, "top": 40, "bottom": 30},
         "xAxis": {"type": "category", "data": xs,
                   "axisLabel": {"fontSize": 9, "interval": 255}},
@@ -419,6 +451,10 @@ def main_page():
     # 1920x1080 page with no scrolling; no RMS block title (it collided with
     # the y-axis name — user request 2026-09-09).
     chart = ui.echart(build_plot_options()).classes('w-full h-[26vh]')
+    # Legend selection state (per client): kept here and re-applied on every
+    # options rebuild — see track_legend.
+    rms_legend_sel = {}
+    chart.on('chart:legendselectchanged', track_legend(rms_legend_sel), ['selected'])
 
     # Slider gets its own full-width row so the track sits visually under
     # the RMS x-axis; the user reads the hovered minute straight off the
@@ -447,6 +483,8 @@ def main_page():
 
     _last_spec_key = [None]
 
+    spec_legend_sel = [{}, {}]  # per pol, per client — see track_legend
+
     pin_ts = [None]  # pinned minute's ts; None = LIVE (follow latest)
 
     def update_spec_charts(_e=None):  # also wired via radio's on_change lambda
@@ -460,7 +498,8 @@ def main_page():
             return
         _last_spec_key[0] = key
         for pol in (0, 1):
-            set_chart_options(spec_charts[pol], build_spec_options(ant, pol, point))
+            set_chart_options(spec_charts[pol], build_spec_options(ant, pol, point,
+                                                                  spec_legend_sel[pol]))
 
     def on_slider_change(_e=None):  # event arg: wired as slider on_value_change
         n = len(HISTORY_WINDOW)
@@ -472,17 +511,19 @@ def main_page():
         pin_ts[0] = HISTORY_WINDOW[i]["ts"] if (i is not None and 0 <= i < n) else None
         idx, point = effective_point()
         time_label.set_text("LIVE" if pin_ts[0] is None else (point["ts"] if point else pin_ts[0]))
-        set_chart_options(chart, build_plot_options(pin_idx=idx))
+        set_chart_options(chart, build_plot_options(pin_idx=idx, legend_sel=rms_legend_sel))
         update_spec_charts()
 
     time_slider.on_value_change(lambda e: on_slider_change())
 
     with ui.row().classes('w-full flex-nowrap items-start gap-2'):
-        spec_charts = [
-            ui.echart(build_spec_options(spec_radio.value, pol, None)).classes(
+        spec_charts = []
+        for pol in (0, 1):
+            c = ui.echart(build_spec_options(spec_radio.value, pol, None,
+                                             spec_legend_sel[pol])).classes(
                 'flex-1 min-w-0 h-[22vh]')
-            for pol in (0, 1)
-        ]
+            c.on('chart:legendselectchanged', track_legend(spec_legend_sel[pol]), ['selected'])
+            spec_charts.append(c)
 
     cols = [
         {'name': 'ant', 'label': 'Ant', 'field': 'ant', 'align': 'left'},
@@ -541,7 +582,7 @@ def main_page():
             # Pinned: keep the knob on the pinned minute while the deque
             # shifts beneath it (full window moves it one step per minute).
             time_slider.value = idx
-        set_chart_options(chart, build_plot_options(pin_idx=idx))
+        set_chart_options(chart, build_plot_options(pin_idx=idx, legend_sel=rms_legend_sel))
         time_label.set_text("LIVE" if idx is None else point["ts"] if point else "")
         update_spec_charts()
         table.rows = build_table_rows()

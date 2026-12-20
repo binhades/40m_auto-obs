@@ -8,7 +8,7 @@ from roach_tools import RF_GAIN_MIN_DB, RF_GAIN_MAX_DB
 
 # --- VERSION CONTROL ---
 UTILS_VERSION = "v0.3.15 (queue file + task uid)"
-DATA_VERSION = "v0.2.0"
+DATA_VERSION = "v0.2.1"  # v0.2.1: optional "trigger_only" field (None backend); v0.2.0: rfgain/dgain
 
 # --- 1. GLOBAL PATHS ---
 USER_HOME = Path.home()
@@ -58,6 +58,18 @@ RA_PATTERN = re.compile(r'^\d{1,2}:\d{1,2}:\d{1,2}(\.\d{1,3})?$')
 DEC_PATTERN = re.compile(r'^[+-]?\d{1,2}:\d{1,2}:\d{1,2}(\.\d{1,3})?$')
 # NEW: Strict duration pattern requiring digits followed by exactly one s, m, or h
 DURATION_PATTERN = re.compile(r'^\d+[smh]$')
+# Free-text fields are whitelisted (v0.2.x hardening): they end up on worker
+# command lines and, for source, in a FITS filename. '+' must be allowed in
+# source (pulsar designations: B0950+08); project_id/observer additionally
+# allow ':'. This is belt-and-braces on top of the driver's shlex.quote —
+# content that can't hurt even if quoting ever regresses.
+ID_PATTERN = re.compile(r'^[A-Za-z0-9._:+-]{1,64}$')
+SOURCE_PATTERN = re.compile(r'^[A-Za-z0-9._+-]{1,64}$')
+# project_id is not free text: Core Array project code = 2 uppercase letters
+# + year 2020..2039 + '_' + 2-digit serial (e.g. CA2026_09). Matches every
+# id in the live queue as of 2026-09-15; free-form ids (P001, FRB2024,
+# N2025_6) are rejected.
+PROJECT_ID_PATTERN = re.compile(r'^[A-Z]{2}20[2-3][0-9]_[0-9]{2}$')
 
 REQUIRED_FIELDS = [
     "project_id", "observer", "source", "ra", "dec",
@@ -71,7 +83,7 @@ ALLOWED_FIELDS = [
     "baseband_enabled", "spec_enabled", "psr_enabled",
     "spec_mode", "spec_integ", "psr_mode", "psr_integ",
     "cal_on", "cal_off",
-    "rfgain", "dgain"
+    "rfgain", "dgain", "trigger_only"
 ]
 
 # --- 5. SHARED LOGIC ---
@@ -157,9 +169,20 @@ def verify_schedule(data, check_past=True):
 
             # --- 4. STRICT VALUE CHECKING ---
             # Source name becomes a FITS filename on the workers; whitespace breaks
-            # filename parsing downstream.
-            if re.search(r"\s", task["source"]):
-                add_error(idx, "Source name must not contain whitespace.")
+            # filename parsing downstream. These three free-text fields also land
+            # on worker command lines — whitelist them (v0.2.x hardening; the
+            # driver additionally shlex.quotes everything).
+            for field, pattern in (("project_id", PROJECT_ID_PATTERN),
+                                   ("observer", ID_PATTERN),
+                                   ("source", SOURCE_PATTERN)):
+                if not isinstance(task[field], str) or not pattern.match(task[field]):
+                    if pattern is PROJECT_ID_PATTERN:
+                        add_error(idx, f"Invalid {field} '{task[field]}'. Must match "
+                                       f"{pattern.pattern} (e.g. CA2026_01).")
+                    else:
+                        add_error(idx, f"Invalid {field} '{task[field]}'. Must match "
+                                       f"{pattern.pattern} (letters/digits/. _ + -"
+                                       f"{', :' if pattern is ID_PATTERN else ''}, max 64).")
 
             if task["mode"] not in VALID_MODES:
                 add_error(idx, f"Invalid mode '{task['mode']}'. Allowed: {', '.join(VALID_MODES)}")
@@ -184,8 +207,16 @@ def verify_schedule(data, check_past=True):
             bb_en = task.get("baseband_enabled", False)
             spec_en = task.get("spec_enabled", False)
             psr_en = task.get("psr_enabled", False)
+            trig_en = task.get("trigger_only", False)
 
-            if bb_en:
+            if "trigger_only" in task and not isinstance(task["trigger_only"], bool):
+                add_error(idx, "'trigger_only' must be a boolean.")
+                trig_en = False
+
+            if trig_en:
+                if bb_en or spec_en or psr_en:
+                    add_error(idx, "Trigger-only is exclusive (no other backend).")
+            elif bb_en:
                 if spec_en or psr_en: add_error(idx, "Baseband is exclusive.")
             else:
                 if not spec_en and not psr_en: add_error(idx, "No backend enabled.")

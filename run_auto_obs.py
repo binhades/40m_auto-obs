@@ -1,17 +1,37 @@
 #!/usr/bin/env python3
 # ==================================================================
 # FAST Core Array - Concurrent Python Driver
-# Version: v0.2.1
-# Updates: Worker liveness poll during the observe phase — an early worker
-#          exit (e.g. receiver "no more storage pool!") now logs
-#          Task <uid> ERROR: worker on <host> exited early (rc=N) plus a
-#          tail of the worker's active logs, instead of a silent "Finished.".
-#          (v0.2.0: live task queue, uid-keyed log contract with GUI v0.4.x.)
+# Version: v0.2.7
+# Updates: disk pre-check follows the backend write path — baseband checks
+#          /disk on the antenna hosts; PSR/Spec (FITS) tasks check /data7
+#          (the NFS DATA3 pool the recorders actually write). Previously
+#          every task checked /disk, so a nearly-full local disk skipped
+#          FITS tasks that never write there (a02, 2026-09-20 morning).
+#          (v0.2.6: summary CSV distinguishes empty observations — status
+#          EMPTY when
+#          EVERY launched worker died early (e.g. late RUN: trigger refused,
+#          nothing recorded — 2026-09-15 NGC6093), PARTIAL when some did.
+#          Daily operator summary CSV ~/log/obs_summary_<YYYY-MM-DD>.csv —
+#          one row per task appended at its terminal state (DONE/EMPTY/
+#          PARTIAL/ERROR/CANCELLED/SKIPPED); day = scheduled-start day; no
+#          rows for
+#          past-skips (they re-fire every engine restart). Controller
+#          v0.4.8 downloads these. (v0.2.4: worker CLI --spec_acc <nacc>
+#          (single value) and --psr_acc <acc> (was 4-field --spec_params /
+#          --psr_params); instrument constants moved into
+#          run_data_recorder.sh v0.1.9 — DEPLOY RECORDER AND DRIVER
+#          TOGETHER. v0.2.3: trigger-only tasks; v0.2.2: shlex.quote on
+#          all schedule fields + engine flock on ~/schedule/.driver.lock;
+#          v0.2.1: worker liveness poll; v0.2.0: live task queue,
+#          uid-keyed log contract with GUI v0.4.x.)
 # ==================================================================
 
 import asyncio
+import csv
+import fcntl
 import json
 import os
+import shlex
 import sys
 import argparse
 import re
@@ -55,6 +75,27 @@ def log(msg):
     with open(session_log_path, "a") as f:
         f.write(formatted + "\n")
 
+# --- DAILY OPERATOR SUMMARY (v0.2.5) ---
+# One row per task, appended when the task reaches a terminal state. Day is
+# the scheduled-start day (a task spanning midnight lands on its start
+# date). Past-skips get NO row: they re-fire on every engine restart and
+# would duplicate rows. Downloaded by the controller GUI (v0.4.8).
+SUMMARY_FIELDS = ["date", "uid", "project_id", "observer", "source", "ra",
+                  "dec", "start_time_cst", "duration_s", "mode", "backends",
+                  "antennas", "rfgain", "dgain", "cal_on", "cal_off",
+                  "status", "actual_start", "actual_end", "notes"]
+
+def summary_status(launched_hosts, failed_hosts):
+    """CSV status for a task that reached its slot end. EMPTY = every
+    launched worker died early (nothing recorded — e.g. late RUN: trigger
+    refused, boards never stream, watchdog kills all receivers); PARTIAL =
+    some hosts lost; DONE = all workers survived to quota."""
+    if not launched_hosts:
+        return "DONE"
+    if failed_hosts >= launched_hosts:
+        return "EMPTY"
+    return "PARTIAL" if failed_hosts else "DONE"
+
 # --- HELPER: REMOTE DISK CHECK ---
 async def check_remote_disk(host, mount_point="/disk"):
     try:
@@ -84,17 +125,53 @@ class ObservationTask:
         self.src = task_data['source']
         self.start_str = task_data['start_time_cst']
         self.ants = task_data['antennas']
+        self.trigger_only = bool(task_data.get('trigger_only', False))
         self.run_started = False
         self.coro = None
+        self.actual_start = ""
 
         dt = datetime.strptime(self.start_str, "%Y-%m-%dT%H:%M:%S")
         self.start_ts = dt.timestamp()
         self.duration = obs_utils.parse_duration(task_data['duration'])
         self.end_ts = self.start_ts + self.duration
 
+    def write_summary(self, status, notes=""):
+        if self.dry_run:
+            return
+        try:
+            backends = []
+            if self.data.get('spec_enabled'): backends.append("Spec")
+            if self.data.get('psr_enabled'): backends.append("PSR")
+            if self.data.get('baseband_enabled'): backends.append("Baseband")
+            if not backends and self.trigger_only:
+                backends = ["trigger_only"]
+            day = self.start_str[:10]
+            path = obs_utils.LOG_DIR / f"obs_summary_{day}.csv"
+            new_file = not path.exists()
+            with open(path, "a", newline="") as f:
+                w = csv.writer(f)
+                if new_file:
+                    w.writerow(SUMMARY_FIELDS)
+                w.writerow([
+                    day, self.uid,
+                    self.data.get('project_id', ''), self.data.get('observer', ''),
+                    self.src, self.data.get('ra', ''), self.data.get('dec', ''),
+                    self.start_str, self.duration,
+                    self.data.get('mode', ''), '+'.join(backends),
+                    ' '.join(self.ants),
+                    self.data.get('rfgain', ''), self.data.get('dgain', ''),
+                    self.data.get('cal_on', ''), self.data.get('cal_off', ''),
+                    status, self.actual_start,
+                    datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    notes,
+                ])
+        except Exception as e:
+            log(f"[SUMMARY] {self.uid}: write failed: {e}")
+
     async def run(self):
         self.run_started = True
         try:
+            self.actual_start = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             log(f"--- Task {self.uid}: {self.src} ({', '.join(self.ants)}) Started ---")
 
             # 1. Pre-Wait
@@ -106,21 +183,30 @@ class ObservationTask:
 
             # 2. Disk Check & Config
             if not self.dry_run:
-                target_hosts = {obs_utils.ANTENNA_HOST_MAP[a] for a in self.ants if a in obs_utils.ANTENNA_HOST_MAP}
-                for target_host in sorted(target_hosts):
-                    if not await check_remote_disk(target_host):
-                        log(f"Task {self.uid} ABORTED: Disk Full on {target_host}")
-                        return
+                if not self.trigger_only:
+                    target_hosts = {obs_utils.ANTENNA_HOST_MAP[a] for a in self.ants if a in obs_utils.ANTENNA_HOST_MAP}
+                    # Check the mount this task actually writes to (recorder:
+                    # baseband -> BASE_ROOT=/disk; PSR/Spec FITS -> DATA3,
+                    # /data7 NFS pool). Checking /disk for FITS tasks skipped
+                    # them whenever the local disk filled even though FITS
+                    # never writes there (a02, 2026-09-20).
+                    mount = "/disk" if self.data.get('baseband_enabled') else "/data7"
+                    for target_host in sorted(target_hosts):
+                        if not await check_remote_disk(target_host, mount):
+                            log(f"Task {self.uid} ABORTED: Disk Full on {target_host}:{mount}")
+                            self.write_summary("SKIPPED", f"Disk Full on {target_host}:{mount}")
+                            return
 
                 # RUN CONFIG in Thread Pool
                 loop = asyncio.get_running_loop()
                 await loop.run_in_executor(None, self.configure_roach_sync)
             
-            # 3. Launch Workers
+            # 3. Launch Workers (skipped for trigger-only tasks)
             host_map = {}
-            for ant in self.ants:
-                h = obs_utils.ANTENNA_HOST_MAP.get(ant)
-                if h: host_map.setdefault(h, []).append(ant)
+            if not self.trigger_only:
+                for ant in self.ants:
+                    h = obs_utils.ANTENNA_HOST_MAP.get(ant)
+                    if h: host_map.setdefault(h, []).append(ant)
             
             workers = []  # (proc, host, ants_on_host) - host needed for early-exit reporting
             for host, ants_on_host in host_map.items():
@@ -142,6 +228,9 @@ class ObservationTask:
             wait_trigger = (self.start_ts - 5) - now
             if wait_trigger > 0:
                 if not self.dry_run: await asyncio.sleep(wait_trigger)
+
+            if self.trigger_only:
+                log(f"Task {self.uid}: Trigger-only - no recorders launched on a01/a02.")
             
             log(f"Task {self.uid}: Triggering...")
             if not self.dry_run: 
@@ -160,6 +249,8 @@ class ObservationTask:
             if remaining > 0:
                 log(f"Task {self.uid}: Observing... ({remaining:.1f}s remaining)")
             reported = set()
+            worker_failures = []
+            failed_hosts = set()
             while True:
                 now = datetime.now().timestamp()
                 if now >= self.end_ts:
@@ -169,7 +260,9 @@ class ObservationTask:
                         if host in reported or proc.returncode is None:
                             continue
                         reported.add(host)
+                        failed_hosts.add(host)
                         log(f"Task {self.uid} ERROR: worker on {host} exited early (rc={proc.returncode})")
+                        worker_failures.append(f"worker on {host} exited early (rc={proc.returncode})")
                         await self.report_worker_tail(host)
                 await asyncio.sleep(min(10, max(0.1, self.end_ts - now)))
             
@@ -178,12 +271,16 @@ class ObservationTask:
                 if proc in active_subprocesses: active_subprocesses.remove(proc)
 
             log(f"Task {self.uid}: Finished.")
+            self.write_summary(summary_status({h for _, h, _ in workers}, failed_hosts),
+                               notes="; ".join(worker_failures))
 
         except asyncio.CancelledError:
             log(f"Task {self.uid}: CANCELLED.")
+            self.write_summary("CANCELLED")
             raise
         except Exception as e:
             log(f"Task {self.uid} ERROR: {e}")
+            self.write_summary("ERROR", str(e))
 
     async def report_worker_tail(self, host):
         """Pull the tail of this task's active worker logs - the only place a
@@ -281,27 +378,42 @@ class ObservationTask:
             ctrl.close()
 
     def build_worker_cmd(self, host, ant_str):
+        # Every field is shlex.quote()d: the string is re-parsed by the
+        # remote shell over ssh, so unquoted client-controlled values were
+        # remote command injection (fixed v0.2.2). quote() turns each value
+        # into exactly one shell word — payload characters stay literal.
         d = self.data
         backends = []
         if d.get('spec_enabled'): backends.append("Spec")
         if d.get('psr_enabled'): backends.append("PSR")
         if d.get('baseband_enabled'): backends.append("Baseband")
-        
-        cmd = f"{obs_utils.WORKER_SCRIPT} -s \"{d['source']}\" -t \"{self.start_str}\" -d {self.duration} -a \"{ant_str}\" -B \"{','.join(backends)},\""
-        cmd += f" -p \"{d['project_id']}\" -o \"{d['observer']}\" -R \"{d['ra']}\" -D \"{d['dec']}\" -r \"{d['receiver']}\" -M \"{d['mode']}\""
-        cmd += f" --psr_mode \"{d.get('psr_mode') or '2-Pols'}\" --spec_mode \"{d.get('spec_mode') or 'F'}\""
-        
+
+        argv = [str(obs_utils.WORKER_SCRIPT),
+                "-s", shlex.quote(d['source']),
+                "-t", shlex.quote(self.start_str),
+                "-d", str(self.duration),
+                "-a", shlex.quote(ant_str),
+                "-B", shlex.quote(','.join(backends) + ','),
+                "-p", shlex.quote(d['project_id']),
+                "-o", shlex.quote(d['observer']),
+                "-R", shlex.quote(d['ra']),
+                "-D", shlex.quote(d['dec']),
+                "-r", shlex.quote(d['receiver']),
+                "-M", shlex.quote(d['mode']),
+                "--psr_mode", shlex.quote(d.get('psr_mode') or '2-Pols'),
+                "--spec_mode", shlex.quote(d.get('spec_mode') or 'F')]
+
         if d.get('spec_enabled'):
             integ = d.get('spec_integ')
-            val = "4 20 48 48" if integ == "0.1s" else "4 20 480 80"
-            cmd += f" --spec_params \"{val}\""
-        
+            val = "48" if integ == "0.1s" else "480"
+            argv += ["--spec_acc", shlex.quote(val)]
+
         if d.get('psr_enabled'):
             integ = d.get('psr_integ')
             val = {"50us": 5, "100us": 11, "200us": 23}.get(integ, 5)
-            cmd += f" --psr_params \"{val}\""
-            
-        return cmd
+            argv += ["--psr_acc", shlex.quote(str(val))]
+
+        return " ".join(argv)
 
 # --- MAIN ENGINE ---
 def read_queue_file(json_file):
@@ -394,6 +506,7 @@ async def main_loop(json_file, dry_run=False):
                         removed = cur_uids - new_uids
                         for uid in sorted(removed):
                             if uid in pending:
+                                pending[uid].write_summary("CANCELLED", "removed from queue before start")
                                 del pending[uid]  # never spawned - no coroutine to cancel
                                 log(f"Task {uid}: CANCELLED.")
                                 continue
@@ -446,6 +559,28 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true", help="Simulate without executing")
     args = parser.parse_args()
     dry_run_mode = args.dry_run
+
+    # Exclusive engine lock, held until exit (fd close on death releases it).
+    # The GUI's pgrep check is advisory; this is the hard guarantee that a
+    # second driver — py or bash, GUI- or terminal-launched — cannot come up
+    # alongside a running one (2026-09-08 dual-driver incident class).
+    lock_path = obs_utils.SCHEDULE_DIR / ".driver.lock"
+    lock_fd = open(lock_path, 'w')
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        holder = "unknown"
+        try:
+            out = subprocess.check_output(
+                ["fuser", "-v", str(lock_path)], stderr=subprocess.STDOUT
+            ).decode()
+            holder = " ".join(out.split())
+        except Exception:
+            pass
+        log(f"[DRIVER] another driver holds {lock_path} ({holder}) - exiting.")
+        sys.exit(2)
+    lock_fd.write(f"{os.getpid()} {datetime.now().isoformat()}\n")
+    lock_fd.flush()
 
     signal.signal(signal.SIGINT, cleanup)
     signal.signal(signal.SIGTERM, cleanup)

@@ -1,8 +1,16 @@
 #!/bin/bash
 # ==================================================================
 # FAST Core Array - Data Recorder
-# Version: v0.1.8
-# Updates: Watchdog: kill receivers on NO-DATA or past end+60s
+# Version: v0.1.10
+# Updates: NO-DATA watchdog deadline is launch+45s when the worker starts
+#          AFTER T0 (engine launched mid-task): the old absolute T0+45s was
+#          already in the past then, killing all receivers seconds after
+#          launch (2026-09-15 4U_0614+091: engine RUN at 08:21 for a 07:10
+#          slot; false "multicast link down"). On-time starts keep T0+45s.
+#          (v0.1.9: PSR files cut to ~2GB: subints_per_file 8192 -> 128
+#          (Stokes) / 256 (2-Pols); instrument constants moved script-local;
+#          driver passes ONLY --spec_acc/--psr_acc — DEPLOYS TOGETHER WITH
+#          DRIVER v0.2.4+.)
 # ==================================================================
 
 # --- TERMINATION TRAP ---
@@ -47,8 +55,8 @@ while getopts s:t:d:a:B:p:o:R:D:r:M:-: flag; do
         M) obs_mode=${OPTARG};;
         -) 
             case "${OPTARG}" in
-                spec_params) spec_params="${!OPTIND}"; OPTIND=$(( $OPTIND + 1 ));;
-                psr_params) psr_params="${!OPTIND}"; OPTIND=$(( $OPTIND + 1 ));;
+                spec_acc) spec_acc="${!OPTIND}"; OPTIND=$(( $OPTIND + 1 ));;
+                psr_acc) psr_acc="${!OPTIND}"; OPTIND=$(( $OPTIND + 1 ));;
                 psr_mode) psr_mode="${!OPTIND}"; OPTIND=$(( $OPTIND + 1 ));;
                 spec_mode) spec_mode="${!OPTIND}"; OPTIND=$(( $OPTIND + 1 ));;
             esac;;
@@ -128,26 +136,40 @@ run_mbspec() {
     local ant=$1
     local core=$2
     local gpu=0  # <--- FORCED SINGLE GPU (Shared)
-    
-    if [ -z "$spec_params" ]; then
-        echo "[ERROR] mbspec failed: --spec_params missing!" >> "${LOG_ROOT}/active_spec_${ant}.log"
+
+    # Instrument constants live here, NOT in the driver: the driver passes
+    # only the science knob (nacc) via --spec_acc.
+    local ntaps=4
+    local log2nchan=20
+    local nchan_full=$(( 1 << log2nchan ))
+    local nchan_sub=65536
+    local nb_offs_n=848035
+    local bandwidth_hz=500000000
+
+    if [ -z "$spec_acc" ]; then
+        echo "[ERROR] mbspec failed: --spec_acc missing!" >> "${LOG_ROOT}/active_spec_${ant}.log"
         return 1
     fi
-    
-    read ntaps log2nchan nacc nbatch <<< "$spec_params"
-    
+    local nacc=$spec_acc
+
+    # nbatch is a write-batching knob, not a science parameter: keyed off
+    # nacc (today only nacc 48 = 0.1s and 480 = 1.0s exist).
+    local nbatch=80
+    case $nacc in
+        48)  nbatch=48 ;;
+        480) nbatch=80 ;;
+    esac
+
     local nchan_wb=0; local nchan_nb=0; local nb_offs=0
     if [[ "$spec_mode" == *"F"* ]]; then
-        nchan_wb=1048576; nchan_nb=0; nb_offs=0
+        nchan_wb=$nchan_full
     else
-        if [[ "$spec_mode" == *"W"* ]]; then nchan_wb=65536; fi
-        if [[ "$spec_mode" == *"N"* ]]; then nchan_nb=65536; nb_offs=848035; fi
+        if [[ "$spec_mode" == *"W"* ]]; then nchan_wb=$nchan_sub; fi
+        if [[ "$spec_mode" == *"N"* ]]; then nchan_nb=$nchan_sub; nb_offs=$nb_offs_n; fi
     fi
-    
-    local nchan_calc=1048576
-    local bandwidth_hz=500000000
+
     local seconds=$(( duration + 1 ))
-    local rec_rows=$(( (seconds * bandwidth_hz) / nacc / nchan_calc ))
+    local rec_rows=$(( (seconds * bandwidth_hz) / nacc / nchan_full ))
     
     local basename="${save_dir}/${source_name}_${mode_short}_${ant}_S_${timestamp_utc}"
     local active_log="${LOG_ROOT}/active_spec_${ant}.log"
@@ -171,34 +193,53 @@ run_mbspec() {
 }
 
 run_specrecv() {
-    local ant=$1; local core=$2; local psr_acc=$psr_params
-    local bandwidth=500000000; local num_fft=4096; local nsblk=1024
+    local ant=$1; local core=$2
+    # Instrument constants live here, NOT in the driver: the driver passes
+    # only the science knob (acc) via --psr_acc.
+    local bandwidth=500000000
+    local num_fft=4096
+    local nsblk=1024
+    local chan_range="0-4095"
+    local interleave=1
+    local wait_pps=1
+    local update_mjd=1
+    local fcenter_mhz=1250
+    local fbw_mhz=500
+    # specrecv2 (Stokes, NPOL=4) rows are exactly 2x specrecv (2-Pols,
+    # NPOL=2) rows (FITS NAXIS1: 16,941,132 vs 8,486,988 B), so
+    # subints_per_file differs per mode to keep both ~2.17 GB/file.
+    # (8192 gave 129/66 GiB files and starved the NFS pool.)
+    local subints_per_file=256
+    if [ "$psr_mode" == "Stokes" ]; then subints_per_file=128; fi
+
     local nacc=$(( psr_acc + 1 ))
     local calc_duration=$(( duration + 1 ))
     local total_subints=$(( calc_duration * bandwidth / nacc / num_fft / nsblk ))
 
     local fname="${save_dir}/${source_name}_${mode_short}_${ant}_P_${timestamp_utc}"
     local active_log="${LOG_ROOT}/active_psr_${ant}.log"
-    
+
     IFS=':' read px py sx sy <<< "${MC_MAP[$ant]}"
-    
+
     # Cleanup only this antenna (matches specrecv AND specrecv2)
     kill_stale "specrecv2? .*_${ant}_"
-    
+
     echo "[WORKER] Launching specrecv for $ant (CPU: $core)..." >> "$active_log"
 
     if [ "$psr_mode" == "Stokes" ]; then
-    	local fits_args="${observer},${source_name},${proj_id},${ra},${dec},FAST_${ant},${receiver},MB4k,LIN,1250,500"
+        local fits_args="${observer},${source_name},${proj_id},${ra},${dec},FAST_${ant},${receiver},MB4k,LIN,${fcenter_mhz},${fbw_mhz}"
         ./specrecv2 "${LOCAL_RECV_IP}@${core}" "${px}:12345" \
             "${LOCAL_RECV_IP}@$((core+1))" "${py}:12345" \
-            "$fname" 4096 $psr_acc 1 0-4095 1024 8192 $total_subints 1 1 "$fits_args" \
+            "$fname" $num_fft $psr_acc $interleave "$chan_range" $nsblk \
+            $subints_per_file $total_subints $wait_pps $update_mjd "$fits_args" \
             >> "$active_log" 2>&1 &
     else
-    	local fits_args="${observer},${source_name},${proj_id},${ra},${dec},FAST_${ant},${receiver},LIN,1250,500"
+        local fits_args="${observer},${source_name},${proj_id},${ra},${dec},FAST_${ant},${receiver},LIN,${fcenter_mhz},${fbw_mhz}"
         ./specrecv "${LOCAL_RECV_IP}@${core}" "${px}:12345" \
-            "$fname" 4096 $psr_acc 1 0-4095 1024 8192 $total_subints 1 1 "$fits_args" \
+            "$fname" $num_fft $psr_acc $interleave "$chan_range" $nsblk \
+            $subints_per_file $total_subints $wait_pps $update_mjd "$fits_args" \
             >> "$active_log" 2>&1 &
-     fi
+    fi
     pids+=($!)
     ant_type_pid["${ant}:psr"]=$!
 }
@@ -246,12 +287,18 @@ done
 # (e.g. 10GbE port down), they wait forever, this script never finishes, and
 # the whole schedule on atlas stalls. Evidence: a CA03 bbrec orphaned on a02
 # 2026-08-24..28 receiving 0 bytes for 4 days. Two guards:
-#   NO-DATA:      still at zero bytes at T0+45s -> multicast link is dead, kill it
+#   NO-DATA:      still at zero bytes at T0+45s (or launch+45s when launched
+#                 after T0) -> multicast link is dead, kill it
 #   HARD TIMEOUT: still running at T0+duration+60s -> kill whatever is left
 watchdog() {
     local t0_unix=$(date -d "$timestamp CST" +%s)
     local no_data_deadline=$(( t0_unix + 45 ))
     local hard_deadline=$(( t0_unix + duration + 60 ))
+    # A late engine start (RUN pressed after T0) must not inherit a deadline
+    # that is already in the past: measure from the actual receiver launch.
+    if (( $(date +%s) > t0_unix )); then
+        no_data_deadline=$(( $(date +%s) + 45 ))
+    fi
     local now key pid ant type logf pattern
 
     while :; do
@@ -267,7 +314,7 @@ watchdog() {
         ant=${key%%:*}; type=${key##*:}
         logf="${LOG_ROOT}/active_${type}_${ant}.log"
         if ! grep -qE 'R: *[1-9]' "$logf" 2>/dev/null; then
-            echo "[WORKER] WATCHDOG: no data from $ant/$type by T0+45s (multicast link down?) - killing receiver." >> "$logf"
+            echo "[WORKER] WATCHDOG: no data from $ant/$type within 45s of launch (multicast link down?) - killing receiver." >> "$logf"
             case $type in
                 spec) pattern="mbspec .*_${ant}_" ;;
                 psr)  pattern="specrecv2? .*_${ant}_" ;;

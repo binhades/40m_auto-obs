@@ -1,12 +1,19 @@
 #!/bin/bash
 # ==================================================================
 # FAST Core Array - Observation Driver
-# Version: v0.2.8
-# Updates: Board config moved into the T-20s window; wordwrite replies checked
+# Version: v0.3.0
+# Updates: worker CLI --spec_acc <nacc> / --psr_acc <acc> (was 4-field
+#          --spec_params / --psr_params); instrument constants moved into
+#          run_data_recorder.sh v0.1.9 — deploy together. (v0.2.9:
+#          single-instance flock on ~/schedule/.driver.lock, same file as
+#          the python driver v0.2.2 — a second driver can no longer come
+#          up alongside a running one (2026-09-08 dual-driver incident);
+#          v0.2.8: board config moved into the T-20s window; wordwrite
+#          replies checked.)
 # ==================================================================
 
 # --- CONFIGURATION ---
-DRIVER_VERSION="v0.2.8"          # The version of THIS script
+DRIVER_VERSION="v0.3.0"          # The version of THIS script
 SUPPORTED_DATA_VERSION="v0.1.0"  # The JSON format version this script understands
 
 JSON_FILE="${1:-${HOME}/schedule/schedule.json}"
@@ -47,6 +54,20 @@ trap cleanup SIGHUP SIGINT SIGTERM
 # --- CHECKS ---
 if ! command -v jq &> /dev/null; then echo "Error: 'jq' missing."; exit 1; fi
 if [ ! -f "$JSON_FILE" ]; then echo "Error: $JSON_FILE missing."; exit 1; fi
+
+# --- SINGLE-INSTANCE LOCK (v0.2.9) ---
+# Same lockfile the python driver (run_auto_obs.py v0.2.2) flocks: py and
+# bash drivers are mutually exclusive whichever way each was launched. The
+# lock is released automatically when the script exits (fd 200 closes).
+if ! command -v flock &> /dev/null; then echo "Error: 'flock' missing."; exit 1; fi
+mkdir -p "${HOME}/schedule"
+LOCKFILE="${HOME}/schedule/.driver.lock"
+exec 200>>"$LOCKFILE"
+if ! flock -n 200; then
+    echo "[CRITICAL ERROR] Another driver holds ${LOCKFILE} - exiting (dual-driver guard, v0.2.9)."
+    exit 2
+fi
+echo "[DRIVER] ${DRIVER_VERSION} engine lock acquired: ${LOCKFILE}"
 
 # --- VERSION CHECK (Decoupled Logic) ---
 json_ver=$(jq -r '.version // "null"' "$JSON_FILE")
@@ -132,12 +153,15 @@ for (( i=0; i<$task_count; i++ )); do
     echo "Task $((i+1)): $src_name | Start: $start_time (CST)"
 
     # 2. PREPARE PARAMETERS
-    spec_args=""; psr_args=""; roach_acc_val=5
+    # Only the acc values are passed to the worker (v0.3.0): instrument
+    # constants (ntaps, log2nchan, nbatch, subints_per_file) live in
+    # run_data_recorder.sh v0.1.9+.
+    spec_acc=""; roach_acc_val=5
 
     if [ "$spec_en" == "true" ]; then
         case "$spec_integ" in
-            "0.1s") spec_args="4 20 48 48" ;;
-            "1.0s") spec_args="4 20 480 80" ;;
+            "0.1s") spec_acc=48 ;;
+            "1.0s") spec_acc=480 ;;
             *) echo "Error: Unknown Spec Integ"; exit 1 ;;
         esac
     fi
@@ -149,7 +173,6 @@ for (( i=0; i<$task_count; i++ )); do
             "200us") psr_acc=23 ;;
             *) echo "Error: Unknown PSR Integ"; exit 1 ;;
         esac
-        psr_args="$psr_acc"
         roach_acc_val=$psr_acc
     fi
 
@@ -210,12 +233,12 @@ for (( i=0; i<$task_count; i++ )); do
         local cmd="$WORKER_SCRIPT -s \"$src_name\" -t \"$start_time\" -d $duration -a \"$ants\" -B \"$backends_flag\" $meta_args --psr_mode \"$psr_mode\" --spec_mode \"$spec_mode\""
         
         # Robust Append
-        if [ -n "$spec_args" ]; then 
-            cmd="$cmd --spec_params \"$spec_args\""
+        if [ -n "$spec_acc" ]; then
+            cmd="$cmd --spec_acc \"$spec_acc\""
         fi
-        
-        if [ -n "$psr_args" ]; then 
-            cmd="$cmd --psr_params \"$psr_args\""
+
+        if [ -n "$psr_acc" ]; then
+            cmd="$cmd --psr_acc \"$psr_acc\""
         fi
         
         ssh -n ${USER}@$host "$cmd" &
